@@ -1,0 +1,262 @@
+import bpy, bmesh, random
+from mathutils import Vector, Matrix, Euler
+
+# ================= НАСТРОЙКИ =================
+# --- общие ---
+SIDE           = 1
+WOOD_HEX       = "6B3F24"
+WOOD_DARKEN    = 1.0
+BEVEL_WIDTH    = 0.012
+BEVEL_SEGS     = 1
+# --- нижние панели, рейка, плинтус ---
+WAINSCOT_FRAC  = 0.40
+PLANK_W        = 0.55
+PLANK_GAP      = 0.008
+PLANK_DEPTH    = 0.025
+BASE_H         = 0.16
+RAIL_H         = 0.14
+RAIL_DEPTH     = 0.055
+TOP_TRIM       = True
+TOP_H          = 0.16
+PANEL_SEED     = None
+# --- боковые стойки ---
+POST_W         = 0.20
+POST_D         = 0.10
+POST_TILT      = 0.012   # лёгкий наклон в радианах
+# --- штукатурка ---
+PLASTER_HEX    = "CBBFA8"
+PLASTER_SHADES = 3
+PLASTER_MIN    = 0.94
+PLASTER_MAX    = 1.03
+FACETED        = True
+CELL           = 0.9
+BUMP           = 0.008
+DETAIL_SEED    = None
+# =============================================
+
+obj = bpy.context.active_object
+if obj is None or obj.type != 'MESH':
+    raise Exception("Выделите куб (Mesh) и запустите скрипт снова")
+if obj.mode != 'OBJECT':
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+# ---------- размеры стены ----------
+if "wall_box" in obj.keys():
+    b = list(obj["wall_box"])
+else:
+    if any(m and m.name == "Wall_Plaster" for m in obj.data.materials):
+        raise Exception("Эта стена уже собрана. Ctrl+Z до чистого куба или возьмите новый.")
+    vs = [v.co for v in obj.data.vertices]
+    b = [min(v.x for v in vs), max(v.x for v in vs),
+         min(v.y for v in vs), max(v.y for v in vs),
+         min(v.z for v in vs), max(v.z for v in vs)]
+
+sx, sy, sz = obj.scale
+xmin, xmax = sorted((b[0] * sx, b[1] * sx))
+ymin, ymax = sorted((b[2] * sy, b[3] * sy))
+zmin, zmax = sorted((b[4] * sz, b[5] * sz))
+obj.scale = (1, 1, 1)
+obj["wall_box"] = [xmin, xmax, ymin, ymax, zmin, zmax]
+
+W, H, T = xmax - xmin, zmax - zmin, ymax - ymin
+if min(W, H, T) <= 0.01:
+    raise Exception("Куб слишком тонкий или плоский")
+xmid, zmid = (xmin + xmax) / 2, (zmin + zmax) / 2
+face_y = ymax if SIDE > 0 else ymin
+
+for m in list(obj.modifiers):
+    obj.modifiers.remove(m)
+
+# ---------- материалы ----------
+def lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+def make_mat(name, hex_, k=1.0):
+    h = hex_.lstrip('#')[:6]
+    col = tuple(min(lin(int(h[i:i+2], 16) / 255) * k, 1.0) for i in (0, 2, 4)) + (1.0,)
+    old = bpy.data.materials.get(name)
+    if old:
+        bpy.data.materials.remove(old)
+    mat = bpy.data.materials.new(name)
+    mat.diffuse_color = col
+    if mat.node_tree is None:
+        try:
+            mat.use_nodes = True
+        except Exception:
+            pass
+    nt = mat.node_tree
+    if nt is not None:
+        bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        if bsdf is None:
+            out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None) \
+                  or nt.nodes.new('ShaderNodeOutputMaterial')
+            bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled')
+            nt.links.new(bsdf.outputs['BSDF'], out.inputs['Surface'])
+        bsdf.inputs['Base Color'].default_value = col
+        bsdf.inputs['Roughness'].default_value = 1.0
+        for key in ('Specular IOR Level', 'Specular'):
+            if key in bsdf.inputs:
+                bsdf.inputs[key].default_value = 0.0
+    return mat
+
+wood_dark = make_mat("Wall_Wood_Dark", WOOD_HEX, WOOD_DARKEN * 0.78)
+wood_mid  = make_mat("Wall_Wood",      WOOD_HEX, WOOD_DARKEN)
+wood_a    = make_mat("Wall_Wood_A",    WOOD_HEX, WOOD_DARKEN * 0.88)
+wood_b    = make_mat("Wall_Wood_B",    WOOD_HEX, WOOD_DARKEN * 1.08)
+wood_post = make_mat("Wall_Wood_Post", WOOD_HEX, WOOD_DARKEN * 0.93)
+plank_mats = [wood_a, wood_mid, wood_b]
+
+NS = max(1, int(PLASTER_SHADES))
+plaster_mats = []
+for i in range(NS):
+    t = i / max(NS - 1, 1)
+    k = PLASTER_MIN + (PLASTER_MAX - PLASTER_MIN) * t
+    plaster_mats.append(make_mat(f"Wall_Plaster_{i+1}", PLASTER_HEX, k))
+
+mat_list = []
+def mi(mat):
+    if mat not in mat_list:
+        mat_list.append(mat)
+    return mat_list.index(mat)
+
+# ---------- bmesh ----------
+bm = bmesh.new()
+
+def add_box(cx, cy, cz, sx_, sy_, sz_, mat_idx, ry=0.0):
+    m = Matrix.LocRotScale(
+        Vector((cx, cy, cz)),
+        Euler((0, ry, 0)),
+        Vector((sx_, sy_, sz_))
+    )
+    vs_ = bmesh.ops.create_cube(bm, size=1.0, matrix=m)['verts']
+    for f in {f for v in vs_ for f in v.link_faces}:
+        f.material_index = mat_idx
+
+def box(cx, cz, sx_, sz_, depth, mat, tilt=0.0):
+    cy = face_y + SIDE * (depth / 2 - 0.01)
+    add_box(cx, cy, cz, sx_, depth, sz_, mi(mat), ry=tilt)
+
+# 0) основа стены
+add_box(xmid, (ymin + ymax) / 2, zmid, W, T, H, mi(plaster_mats[NS // 2]))
+
+# 1) плинтус
+random.seed(PANEL_SEED)
+wain_top  = zmin + H * WAINSCOT_FRAC
+panel_bot = zmin + BASE_H
+panel_top = wain_top - RAIL_H
+panel_h   = panel_top - panel_bot
+
+box(xmid, zmin + BASE_H / 2, W, BASE_H, RAIL_DEPTH * 0.85, wood_dark)
+
+# 2) панели с лёгкой нерегулярностью
+if panel_h > 0.05:
+    zc = (panel_bot + panel_top) / 2
+    box(xmid, zc, W, panel_h, 0.018, wood_dark)
+    n = max(1, round(W / PLANK_W))
+    pw = W / n
+    last = -1
+    x_cursor = xmin
+    for i in range(n):
+        k = random.choice([j for j in range(3) if j != last])
+        last = k
+        # лёгкая нерегулярность ширины и глубины
+        w_jitter  = pw * random.uniform(-0.04, 0.04)
+        d_jitter  = random.uniform(0.0, 0.006)
+        z_jitter  = random.uniform(-0.004, 0.004)
+        tilt      = random.uniform(-0.007, 0.007)
+        actual_w  = pw + w_jitter - PLANK_GAP
+        cx        = x_cursor + (pw + w_jitter) / 2
+        x_cursor += pw + w_jitter
+        box(cx, zc + z_jitter, actual_w, panel_h, PLANK_DEPTH + d_jitter,
+            plank_mats[k], tilt=tilt)
+
+# 3) верхняя рейка
+box(xmid, wain_top - RAIL_H / 2, W, RAIL_H, RAIL_DEPTH, wood_mid)
+
+# 4) планка под потолком
+trim_on = TOP_TRIM and WAINSCOT_FRAC < 0.95
+if trim_on:
+    box(xmid, zmax - TOP_H / 2, W, TOP_H, RAIL_DEPTH * 0.85, wood_mid)
+
+# 5) боковые стойки
+tilt_l = random.uniform(-POST_TILT, 0)
+tilt_r = random.uniform(0, POST_TILT)
+# левая стойка немного шире
+post_w_l = POST_W * random.uniform(1.0, 1.08)
+post_w_r = POST_W
+
+box(xmin + post_w_l / 2, zmid, post_w_l, H, POST_D, wood_post, tilt=tilt_l)
+box(xmax - post_w_r / 2, zmid, post_w_r, H, POST_D, wood_post, tilt=tilt_r)
+
+# 6) гранёная штукатурка
+random.seed(DETAIL_SEED)
+pz0 = wain_top
+pz1 = zmax - (TOP_H if trim_on else 0.0)
+PH  = pz1 - pz0
+
+if FACETED and PH > 0.2:
+    nx = max(2, round(W / CELL))
+    nz = max(2, round(PH / CELL))
+    grid = []
+    for j in range(nz + 1):
+        row = []
+        for i in range(nx + 1):
+            x = xmin + W * i / nx
+            z = pz0 + PH * j / nz
+            off = 0.0
+            if 0 < i < nx and 0 < j < nz:
+                x   += random.uniform(-0.3, 0.3) * W / nx
+                z   += random.uniform(-0.3, 0.3) * PH / nz
+                off  = random.uniform(0, BUMP)
+            row.append(bm.verts.new((x, face_y + SIDE * (0.005 + off), z)))
+        grid.append(row)
+
+    tris = []
+    for j in range(nz):
+        for i in range(nx):
+            a, b_ = grid[j][i], grid[j][i+1]
+            c, d  = grid[j+1][i+1], grid[j+1][i]
+            if random.random() < 0.5:
+                pairs = [(a, b_, c), (a, c, d)]
+            else:
+                pairs = [(a, b_, d), (b_, c, d)]
+            for t in pairs:
+                t = list(t)
+                if SIDE > 0:
+                    t.reverse()
+                tris.append(bm.faces.new(t))
+
+    tris.sort(key=lambda f: (round(f.calc_center_median().z, 4),
+                              f.calc_center_median().x))
+
+    assigned = {}
+    for f in tris:
+        used = {assigned[nf] for e in f.edges
+                for nf in e.link_faces if nf in assigned}
+        # 65% — избегаем соседних оттенков, 35% — случайно
+        if random.random() < 0.65:
+            choices = [k for k in range(NS) if k not in used] or list(range(NS))
+        else:
+            choices = list(range(NS))
+        k = random.choice(choices)
+        assigned[f] = k
+        f.material_index = mi(plaster_mats[k])
+        f.smooth = False
+
+# ---------- финал ----------
+me = obj.data
+me.clear_geometry()
+me.materials.clear()
+bm.to_mesh(me)
+bm.free()
+for m in mat_list:
+    me.materials.append(m)
+me.update()
+
+bev = obj.modifiers.new("Bevel", 'BEVEL')
+bev.width          = BEVEL_WIDTH
+bev.segments       = BEVEL_SEGS
+bev.limit_method   = 'ANGLE'
+bev.angle_limit    = 0.785
+
+print(f"Готово: стена {W:.2f} x {H:.2f} м, материалов: {len(mat_list)}")
